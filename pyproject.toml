@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "time-tracker"
+version = "0.3.0"
+description = "tmux session time tracker, ticket-aware"
+requires-python = ">=3.9"
+dependencies = ["typer>=0.12"]
+
+[project.scripts]
+tt = "time_tracker.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["time_tracker"]
