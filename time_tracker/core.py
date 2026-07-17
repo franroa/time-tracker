@@ -23,6 +23,11 @@ PROJECTS_DIR = Path.home() / ".claude/projects"
 
 JIRA_BASE = "https://technosylva.atlassian.net/browse"
 
+# Uppercase Jira key, e.g. P0004-786 or SDI2402-1284. Deliberately case-sensitive:
+# session/branch text is mostly lowercase except pasted ticket keys, so matching
+# lowercase would produce false keys out of names like "fix-bug-123".
+TICKET_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,9}-\d+)(?![A-Za-z0-9])")
+
 
 # ── time helpers ─────────────────────────────────────────────────────────────
 
@@ -89,6 +94,41 @@ def current_tmux_session() -> Optional[str]:
         return None
 
 
+def list_tmux_sessions() -> list:
+    try:
+        out = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#S"],
+            capture_output=True, text=True, timeout=2,
+        )
+        return [s for s in out.stdout.splitlines() if s.strip()]
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return []
+
+
+def session_pane_path(session: str) -> Optional[str]:
+    try:
+        out = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", session, "#{pane_current_path}"],
+            capture_output=True, text=True, timeout=2,
+        )
+        return out.stdout.strip() or None
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return None
+
+
+def git_branch(path: str) -> Optional[str]:
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, "branch", "--show-current"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if out.returncode != 0:
+            return None
+        return out.stdout.strip() or None
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return None
+
+
 # ── ticket assignments ───────────────────────────────────────────────────────
 
 def load_assignments() -> dict:
@@ -112,6 +152,44 @@ def ticket_for(session: str, assignments: Optional[dict] = None) -> Optional[str
         assignments = load_assignments()
     rec = assignments.get(session)
     return rec.get("ticket") if rec else None
+
+
+def infer_ticket(session: str) -> Optional[tuple]:
+    """Best-effort ticket inference for a session nobody explicitly assigned.
+
+    Tries the session name first (aoe worktree sessions embed the branch, e.g.
+    aoe_SP-SDI2402-1284-weat_67e9c2d0), then the git branch of the session's
+    active pane. Returns (ticket, source) or None.
+    """
+    m = TICKET_RE.search(session)
+    if m:
+        return m.group(1), "session-name"
+    path = session_pane_path(session)
+    if path:
+        branch = git_branch(path)
+        if branch:
+            m = TICKET_RE.search(branch)
+            if m:
+                return m.group(1), "git-branch"
+    return None
+
+
+def resolve_ticket(session: str, assignments: Optional[dict] = None) -> tuple:
+    """Ticket to stamp on an event right now: explicit assignment (skill-driven,
+    updated on every working-on-ticket run) wins; otherwise infer fresh.
+
+    Inference is deliberately NOT persisted: sessions get reused for different
+    tickets, so a stale stored guess would keep mis-attributing time. Re-deriving
+    it per event tracks branch switches automatically. Returns (ticket, source)
+    where source is "assigned", "session-name", "git-branch", or (None, None).
+    """
+    ticket = ticket_for(session, assignments)
+    if ticket:
+        return ticket, "assigned"
+    inferred = infer_ticket(session)
+    if inferred:
+        return inferred
+    return None, None
 
 
 def lookup_ticket_details(ticket_key: str) -> dict:
@@ -165,11 +243,12 @@ def unassign_ticket(session: str) -> Optional[dict]:
 
 def log_event(action: str, session: str) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ticket, _ = resolve_ticket(session)
     event = {
         "ts": now().isoformat(),
         "action": action,
         "session": session,
-        "ticket": ticket_for(session),
+        "ticket": ticket,
     }
     with open(LOG_FILE, "a") as f:
         f.write(json.dumps(event) + "\n")

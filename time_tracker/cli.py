@@ -49,11 +49,11 @@ def status() -> None:
         return
     current = core.current_session(events)
     assignments = core.load_assignments()
-    typer.echo("Today:")
+    typer.echo("Today:  (* = ticket inferred, not skill-assigned)")
     total = 0.0
     for session, secs in sorted(by_session.items(), key=lambda x: -x[1]):
-        ticket = core.ticket_for(session, assignments)
-        tag = f" [{ticket}]" if ticket else ""
+        ticket, source = core.resolve_ticket(session, assignments)
+        tag = f" [{ticket}{'' if source == 'assigned' else '*'}]" if ticket else ""
         marker = " <" if session == current else ""
         typer.echo(f"  {session:<28}{tag:<14} {core.fmt(secs)}{marker}")
         total += secs
@@ -206,7 +206,13 @@ def ticket(session: Optional[str] = typer.Argument(None, help="tmux session (def
     session = _resolve_session(session)
     rec = core.load_assignments().get(session)
     if not rec:
-        typer.echo(f"No ticket assigned to session '{session}'")
+        inferred = core.infer_ticket(session)
+        if inferred:
+            tk, source = inferred
+            typer.echo(f"Session: {session}")
+            typer.echo(f"  Ticket : {tk} (inferred from {source}; run `tt assign` to pin)")
+        else:
+            typer.echo(f"No ticket assigned to session '{session}'")
         return
     typer.echo(f"Session: {session}")
     typer.echo(f"  Ticket : {rec.get('ticket')}")
@@ -216,6 +222,54 @@ def ticket(session: Optional[str] = typer.Argument(None, help="tmux session (def
         typer.echo(f"  Status : {rec['status']}")
     if rec.get("url"):
         typer.echo(f"  URL    : {rec['url']}")
+
+
+@app.command()
+def sweep(
+    relabel_period: Optional[str] = typer.Option(
+        None, "--relabel", "-r",
+        help="Also stamp no-ticket events in this period (today | yesterday | week | YYYY-MM-DD) with each session's resolved ticket.",
+    ),
+) -> None:
+    """Resolve a ticket for every live tmux session (assignment or inference)."""
+    sessions = core.list_tmux_sessions()
+    if not sessions:
+        typer.secho("No tmux sessions found (is tmux running?).", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+    assignments = core.load_assignments()
+    resolved = {}
+    for session in sorted(sessions):
+        tk, source = core.resolve_ticket(session, assignments)
+        if tk:
+            resolved[session] = tk
+            typer.echo(f"  {session:<42} {tk} ({source})")
+        else:
+            typer.echo(f"  {session:<42} -")
+
+    if relabel_period is None:
+        return
+    if not core.is_period(relabel_period):
+        typer.secho("Unknown period. Use: today yesterday week YYYY-MM-DD", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    start, end, label = core.window(relabel_period)
+    lo = start.astimezone(timezone.utc)
+    hi = end.astimezone(timezone.utc)
+
+    def transform(e):
+        if e.get("ticket") is not None or e.get("session") not in resolved:
+            return e
+        try:
+            ts = core.parse_ts(e["ts"])
+        except (KeyError, ValueError):
+            return e
+        if not (lo <= ts < hi):
+            return e
+        e["ticket"] = resolved[e["session"]]
+        return e
+
+    changed = core.rewrite_events(transform)
+    typer.echo(f"Relabelled {changed} no-ticket event(s) in {label}.")
 
 
 # ── plumbing ─────────────────────────────────────────────────────────────────
